@@ -106,7 +106,7 @@ jobs:
           # string "0", so the value stays quoted here and the container gets all
           # 64 hex characters the config validator expects
           docker run -d --name mcp-gateway-smoke -p 8080:8080 \
-            -v ${{ github.workspace }}/tests/fixtures:/tmp/fixtures:ro \
+            -v ${{ github.workspace }}/tests/fixtures:/app/tests/fixtures:ro \
             -e MCPGW_MASTER_KEY='0000000000000000000000000000000000000000000000000000000000000000' \
             -e MCPGW_PUBLIC_URL=http://localhost:8080 \
             -e MCPGW_ADMIN_EMAIL=admin@example.com \
@@ -131,12 +131,15 @@ jobs:
           # stdio upstream spawn inside the container — `bun` ships in the image and
           # the fixture is the file inside the whole tests/fixtures directory mounted
           # into it above: a single-file mount would leave the fixture's sibling
-          # ./register-tools.js unresolvable and the stdio spawn would die
+          # ./register-tools.js unresolvable and the stdio spawn would die.
+          # The mount lives under /app so the fixture's bare imports resolve from the
+          # image's /app/node_modules; /tmp/fixtures worked on older Bun releases but
+          # is outside the package and left the spawn with "Connection closed".
           MCPGW_SMOKE_EMAIL: admin@example.com
           MCPGW_SMOKE_PASSWORD: ci-bootstrap-password
           MCPGW_METRICS_TOKEN: ci-metrics-token-0123456789
           MCPGW_SMOKE_COMMAND: bun
-          MCPGW_SMOKE_FIXTURE: /tmp/fixtures/echo-mcp-server.ts
+          MCPGW_SMOKE_FIXTURE: /app/tests/fixtures/echo-mcp-server.ts
         run: bun run scripts/smoke.ts --base-url http://localhost:8080
       - name: Stop the smoke container
         if: always()
