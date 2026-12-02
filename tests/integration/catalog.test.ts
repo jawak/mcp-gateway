@@ -32,17 +32,24 @@ function fakePool(
 		{
 			tools?: ToolSpec[];
 			fail?: string;
+			/** Fail the first connect for this slug, then succeed. */
+			failOnce?: string;
 			resources?: Array<{ uri: string; name: string }>;
 			prompts?: Array<{ name: string; description?: string }>;
 		}
 	>
 ) {
 	const hits: Record<string, number> = {};
+	const failedOnce = new Set<string>();
 	const pool = new UpstreamPool({
 		connect: async (record: UpstreamRecord) => {
 			hits[record.slug] = (hits[record.slug] ?? 0) + 1;
 			const entry = fixture[record.slug] ?? {};
 			if (entry.fail) throw new Error(entry.fail);
+			if (entry.failOnce && !failedOnce.has(record.slug)) {
+				failedOnce.add(record.slug);
+				throw new Error(entry.failOnce);
+			}
 			return {
 				slug: record.slug,
 				transport: 'stdio',
@@ -125,12 +132,18 @@ function profileWith(
 
 function catalogFor(
 	fixture: Parameters<typeof fakePool>[0],
-	options: { ttlMs?: number; skipUnhealthy?: boolean; pageSize?: number } = {}
+	options: {
+		ttlMs?: number;
+		errorTtlMs?: number;
+		skipUnhealthy?: boolean;
+		pageSize?: number;
+	} = {}
 ) {
 	const { pool, hits } = fakePool(fixture);
 	const catalog = new ToolCatalog({
 		pool,
 		ttlMs: options.ttlMs ?? 60_000,
+		errorTtlMs: options.errorTtlMs,
 		skipUnhealthy: options.skipUnhealthy ?? false,
 		pageSize: options.pageSize,
 		log: {
@@ -217,6 +230,22 @@ describe('cache', () => {
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		await catalog.listTools(profile.id);
 		expect(hits['cat-ttl:tools']).toBe(2);
+	});
+
+	test('a failed fetch is retried after the short error window, not the full TTL', async () => {
+		const record = persistUpstream('cat-retry');
+		const profile = profileWith([record.slug]);
+		const { catalog } = catalogFor(
+			{
+				'cat-retry': { tools: [{ name: 'back' }], failOnce: 'spawn failed' }
+			},
+			{ ttlMs: 60_000, errorTtlMs: 10 }
+		);
+		// first fetch fails; the error must not be cached for the 60s success TTL
+		expect((await catalog.listTools(profile.id)).items).toEqual([]);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const recovered = await catalog.listTools(profile.id);
+		expect(recovered.items.map((tool) => tool.name)).toEqual(['cat-retry__back']);
 	});
 
 	test('registry and health events invalidate the cache', async () => {

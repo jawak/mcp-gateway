@@ -381,6 +381,9 @@ export class UpstreamPool {
 /** Compare the parts of a record that require a reconnect when changed. */
 function sameConnection(a: UpstreamRecord, b: UpstreamRecord): boolean {
 	return (
+		// A delete + recreate with the same slug and DSN is still a different
+		// upstream; the old handle belongs to a record that no longer exists.
+		a.id === b.id &&
 		a.transport === b.transport &&
 		a.timeoutMs === b.timeoutMs &&
 		JSON.stringify(a.connection) === JSON.stringify(b.connection) &&

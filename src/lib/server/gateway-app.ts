@@ -78,6 +78,12 @@ export function createGatewayApp(options: {
 		if (enabled) return;
 		void pool.close(slug, { graceMs: 1_000, reason: 'manual' });
 	});
+	// Deletion emits `upstream.changed` (enabled: false), not `upstream.enabled`.
+	// Without this the pooled child outlives the record it belonged to.
+	const offUpstreamDeleted = events.on('upstream.changed', ({ slug, enabled }) => {
+		if (enabled) return;
+		void pool.close(slug, { graceMs: 1_000, reason: 'manual' });
+	});
 
 	// Warm the pinned upstreams in the background. Deliberately not awaited: one
 	// slow or broken upstream must not delay the gateway accepting requests, and the
@@ -101,6 +107,7 @@ export function createGatewayApp(options: {
 			offRevoked();
 			offSuspended();
 			offUpstreamRemoved();
+			offUpstreamDeleted();
 			await sessions.closeAll('shutdown');
 			await pool.closeAll(5_000);
 			log.info('gateway resources released');

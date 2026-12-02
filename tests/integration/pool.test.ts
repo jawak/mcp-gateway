@@ -18,9 +18,17 @@ import { uuidv7 } from '../../src/lib/shared/ids';
 
 const FIXTURE = path.join(import.meta.dirname, '..', 'fixtures', 'echo-mcp-server.ts');
 
+const stableIds = new Map<string, string>();
 function record(slug: string, overrides: Partial<UpstreamRecord> = {}): UpstreamRecord {
+	// One upstream keeps one id across calls; a delete + recreate is modelled by
+	// passing an explicit `id` override.
+	let id = stableIds.get(slug);
+	if (!id) {
+		id = uuidv7();
+		stableIds.set(slug, id);
+	}
 	return {
-		id: uuidv7(),
+		id,
 		slug,
 		name: slug,
 		transport: 'stdio',
@@ -159,6 +167,18 @@ describe('pool — reuse', () => {
 		const pool = poolFor(factories);
 		await pool.get(record('a', { connection: { command: 'one' } }));
 		await pool.get(record('a', { connection: { command: 'two' } }));
+		expect(factories.a.opens()).toBe(2);
+		expect(factories.a.closes()).toBe(1);
+		await pool.closeAll(0);
+	});
+
+	test('a recreated upstream with the same connection forces a reconnect', async () => {
+		const factories = { a: fakeHandle('a') };
+		const pool = poolFor(factories);
+		const connection = { command: 'same' };
+		await pool.get(record('a', { connection }));
+		// delete + create gives a new id even though slug and DSN are unchanged
+		await pool.get(record('a', { connection, id: uuidv7() }));
 		expect(factories.a.opens()).toBe(2);
 		expect(factories.a.closes()).toBe(1);
 		await pool.closeAll(0);

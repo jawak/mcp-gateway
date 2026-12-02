@@ -48,6 +48,11 @@ export type CatalogOptions = {
 	snapshot?: () => RegistrySnapshot;
 	/** Cache lifetime for the raw (unfiltered) upstream tool sets. */
 	ttlMs?: number;
+	/**
+	 * Retry window after a failed fetch. Defaults to min(ttlMs, 5s): a transient
+	 * spawn/transport error must not hide a recovered upstream for the full TTL.
+	 */
+	errorTtlMs?: number;
 	/** Skip upstreams the health monitor considers dead/unconfigured. */
 	skipUnhealthy?: boolean;
 	/** How many upstreams are asked at the same time. */
@@ -76,6 +81,7 @@ export class ToolCatalog {
 	#pool: UpstreamPool;
 	#snapshot: () => RegistrySnapshot;
 	#ttlMs: number;
+	#errorTtlMs: number;
 	#skipUnhealthy: boolean;
 	#fanout: number;
 	#pageSize: number;
@@ -91,6 +97,7 @@ export class ToolCatalog {
 		this.#snapshot = options.snapshot ?? getSnapshot;
 		const config = getConfig();
 		this.#ttlMs = options.ttlMs ?? config.catalogTtlMs;
+		this.#errorTtlMs = Math.min(options.errorTtlMs ?? 5_000, this.#ttlMs);
 		this.#skipUnhealthy = options.skipUnhealthy ?? true;
 		this.#fanout = Math.max(1, options.fanoutConcurrency ?? 8);
 		this.#pageSize = options.pageSize ?? 0;
@@ -340,21 +347,20 @@ export class ToolCatalog {
 	async #toolsForLink(link: ScopeEntry): Promise<UpstreamTools> {
 		const slug = link.upstream.slug;
 		const cached = this.#byUpstream.get(slug);
-		if (cached && Date.now() - cached.fetchedAt < this.#ttlMs) return cached;
+		if (cached) {
+			const age = Date.now() - cached.fetchedAt;
+			// Failures get the short window; successful sets keep the full TTL. The
+			// old code returned errors for the full TTL (the 5s branch was dead),
+			// so one transient spawn error hid the upstream from tools/list for a
+			// minute — and every retry reused the same cached failure.
+			if (age < (cached.error ? this.#errorTtlMs : this.#ttlMs)) return cached;
+		}
 
 		const pending = this.#inFlight.get(slug);
 		if (pending) return pending;
 
 		const flight = this.#fetchTools(link.upstream).finally(() => this.#inFlight.delete(slug));
 		this.#inFlight.set(slug, flight);
-		// a cold upstream that health already knows is dead should not be spawned
-		if (
-			cached?.error &&
-			this.#ttlMs > 0 &&
-			Date.now() - cached.fetchedAt < Math.min(this.#ttlMs, 5_000)
-		) {
-			return cached;
-		}
 		const fresh = await flight;
 		this.#byUpstream.set(slug, fresh);
 		return fresh;

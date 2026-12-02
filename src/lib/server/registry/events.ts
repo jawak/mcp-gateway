@@ -59,5 +59,17 @@ export class EventBus {
 	}
 }
 
-/** Process-wide bus. Import this instead of creating instances. */
-export const events = new EventBus();
+/**
+ * Process-wide bus. Import this instead of creating instances.
+ *
+ * In production there are two module graphs in one process: the Bun entrypoint
+ * bundle and the SvelteKit server bundle. A module-local singleton gives them
+ * separate buses, so a write in the dashboard never invalidates the catalog or
+ * closes the pool in the data plane. Dev runs through SvelteKit's single graph,
+ * where the module must stay local so HMR does not inherit stale listeners.
+ */
+const globalStore = globalThis as typeof globalThis & { __mcpgwEventBus?: EventBus };
+export const events =
+	process.env.NODE_ENV === 'production'
+		? (globalStore.__mcpgwEventBus ??= new EventBus())
+		: new EventBus();

@@ -153,6 +153,8 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 	let generation = 0;
 	let connected = false;
 	let closing = false;
+	/** Concurrent callers share one spawn; without this a dead upstream forks N children. */
+	let spawnPromise: Promise<void> | undefined;
 	let spawnCount = 0;
 	let consecutiveFailures = 0;
 	let coolingUntil = 0;
@@ -232,7 +234,6 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 		};
 
 		child = readChild(transport);
-		child = readChild(transport);
 		lastTransport = transport;
 		attachStderr(transport);
 		spawnCount += 1;
@@ -252,6 +253,15 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 			);
 			lastError = message;
 			throw new UpstreamTransportError(record.slug, message, true);
+		}
+
+		// close() may have landed while the handshake was in flight; never publish a
+		// client that the handle has already been asked to abandon.
+		if (closing) {
+			await safeClose(nextClient, transport);
+			client = undefined;
+			connected = false;
+			throw new UpstreamTransportError(record.slug, 'handle is closed');
 		}
 
 		client = nextClient;
@@ -286,7 +296,9 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 
 	/** Escalate SIGTERM → SIGKILL until the child is actually reaped. */
 	async function ensureChildGone(transport?: StdioClientTransport): Promise<void> {
-		const proc = child ?? readChild(transport);
+		// Prefer the child that belongs to the transport we are closing: `child`
+		// may already point at a newer spawn when close() races a reconnect.
+		const proc = readChild(transport) ?? child;
 		if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
 		try {
 			proc.kill('SIGTERM');
@@ -312,13 +324,34 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 	}
 
 	/**
+	 * Reap a client before replacing it. The SDK clears its own transport on close
+	 * without guaranteeing that our `onclose` ran first, so a stale client can
+	 * outlive `connected === true`; the child behind it must still be killed or
+	 * every reconnect leaks an `npx` wrapper.
+	 */
+	async function discardClient(): Promise<void> {
+		const staleClient = client;
+		const staleTransport = lastTransport;
+		client = undefined;
+		connected = false;
+		if (staleClient || staleTransport) await safeClose(staleClient, staleTransport);
+	}
+
+	/**
 	 * Every request path self-heals: a child that died between calls is respawned
 	 * (subject to the restart backoff), so a crash costs one delayed call instead of
 	 * an upstream that stays broken until an admin intervenes.
 	 */
 	async function ready(): Promise<Client> {
 		await handle.ensureAlive();
-		return active();
+		try {
+			return active();
+		} catch {
+			// `onclose` can land between ensureAlive() and active(); one recycle is
+			// enough to turn that race into a slow call instead of a hard failure.
+			await handle.ensureAlive();
+			return active();
+		}
 	}
 
 	const handle: UpstreamHandle = {
@@ -333,11 +366,22 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 
 		async ensureAlive() {
 			if (closing) throw new UpstreamTransportError(record.slug, 'handle is closed');
-			if (connected && client) return;
+			// `connected` is only our cached view. The SDK clears `client.transport`
+			// when it closes, and if our onclose is missed the flag stays true — the
+			// dead client would then be reused forever with "Not connected".
+			if (connected && client?.transport) return;
 			if (Date.now() < coolingUntil) {
 				throw new UpstreamCoolingDownError(record.slug, coolingUntil - Date.now());
 			}
-			await spawn();
+			// Concurrent callers must share one spawn: ten requests hitting a dead
+			// upstream used to fork ten children and leak all but the last.
+			spawnPromise ??= (async () => {
+				await discardClient();
+				await spawn();
+			})().finally(() => {
+				spawnPromise = undefined;
+			});
+			await spawnPromise;
 		},
 
 		async close(closeOptions = {}) {
@@ -430,10 +474,9 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 		},
 
 		async readResource(uri, readOptions = {}): Promise<ReadResourceResult> {
-			const result = await active().readResource(
-				{ uri },
-				{ timeout: readOptions.timeoutMs ?? record.timeoutMs }
-			);
+			const result = await (
+				await ready()
+			).readResource({ uri }, { timeout: readOptions.timeoutMs ?? record.timeoutMs });
 			return { contents: result.contents as unknown[] };
 		},
 
@@ -466,7 +509,7 @@ export async function connectStdio(options: StdioHandleOptions): Promise<Upstrea
 		async ping(timeoutMs) {
 			const started = Date.now();
 			await withTimeout(
-				active().ping({ timeout: timeoutMs }),
+				(await ready()).ping({ timeout: timeoutMs }),
 				timeoutMs + 500,
 				`ping timed out after ${timeoutMs}ms`
 			);

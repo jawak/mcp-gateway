@@ -225,6 +225,31 @@ describe('stdio upstream — failure, restart and close', () => {
 		expect(handle.diagnostics().spawnCount).toBeGreaterThanOrEqual(2);
 	});
 
+	test('a client whose SDK transport vanished is recycled, not reused forever', async () => {
+		const handle = await open();
+		const client = handle.client() as unknown as { _transport?: unknown };
+		// Simulate the production divergence: the SDK dropped its transport (and
+		// every call now throws the SDK's "Not connected") while `connected` stayed
+		// true because our onclose never ran.
+		client._transport = undefined;
+		expect(handle.connected).toBe(true);
+
+		const { tools } = await handle.listTools();
+		expect(tools.map((tool) => tool.name)).toContain('echo');
+		expect(handle.diagnostics().spawnCount).toBeGreaterThanOrEqual(2);
+	});
+
+	test('concurrent ensureAlive calls share a single respawn', async () => {
+		const handle = await open();
+		const client = handle.client() as unknown as { _transport?: unknown };
+		client._transport = undefined;
+		const before = handle.diagnostics().spawnCount ?? 0;
+
+		await Promise.all(Array.from({ length: 5 }, () => handle.ensureAlive()));
+
+		expect(handle.diagnostics().spawnCount).toBe(before + 1);
+	});
+
 	test('while cooling down, calls fail fast with retryAfterMs', async () => {
 		let error: unknown;
 		try {
