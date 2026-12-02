@@ -10,24 +10,23 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import path from 'node:path';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { desc, eq } from 'drizzle-orm';
 import { createUpstream, ensureLoaded, updateUpstream } from '../../src/lib/server/registry';
-import { auditLog } from '../../src/lib/server/db/schema';
-import { getDb, useDatabaseForTests } from '../../src/lib/server/db';
+import { getDb, getSqlite, useDatabaseForTests } from '../../src/lib/server/db';
 import { runMigrations } from '../../src/lib/server/db/migrate';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'mcpgw-audit-cmd-'));
 const actor = { actorId: 'auditor', ip: '203.0.113.9' };
 
 function lastAudit(action: string, target: string): Record<string, unknown> | undefined {
-	const row = getDb()
-		.select()
-		.from(auditLog)
-		.where(eq(auditLog.action, action))
-		.orderBy(desc(auditLog.id))
-		.all()
-		.find((entry) => entry.targetId === target);
-	return (row?.meta ?? undefined) as Record<string, unknown> | undefined;
+	// UUIDv7 is only time-ordered down to the millisecond: two audit rows written
+	// in the same tick sort randomly. SQLite's rowid is the insertion order, which
+	// is exactly what "last audit row" means here.
+	const row = getSqlite()
+		.query<{ meta: string | null }, [string, string]>(
+			'SELECT meta FROM audit_log WHERE action = ? AND target_id = ? ORDER BY rowid DESC LIMIT 1'
+		)
+		.get(action, target);
+	return row?.meta ? (JSON.parse(row.meta) as Record<string, unknown>) : undefined;
 }
 
 beforeAll(() => {
