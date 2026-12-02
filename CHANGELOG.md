@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-02
+
+### Fixed
+
+- stdio upstreams no longer disappear from `tools/list` after a transport
+  closes silently: a client whose SDK transport is gone is recycled, concurrent
+  callers share one spawn, and the previous child is reaped before a respawn.
+- the pool treats a recreated upstream as a new connection even when its slug
+  and DSN are unchanged, so delete + create cannot reuse a stale handle.
+- a failed catalog fetch is retried after 5 seconds instead of being cached for
+  the full catalog TTL.
+- the event bus is shared between the Bun entrypoint and the SvelteKit bundle in
+  production, so dashboard writes invalidate the catalog and close pooled
+  children immediately.
+- deleting an upstream now closes its pooled child process.
+
 ## [0.1.4] - 2026-09-29
 
 ### Added
